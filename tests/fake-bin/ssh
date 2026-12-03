@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Test double. Runs the remote command locally and marks Docker calls as dest.
+set -euo pipefail
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -p | -o | -i | -l | -F | -c | -J)
+      shift
+      shift
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      shift
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+if [[ $# -lt 1 ]]; then
+  echo "fake ssh: missing host" >&2
+  exit 2
+fi
+shift
+export FAKE_DOCKER_SIDE=dest
+if [[ $# -eq 0 ]]; then
+  echo "fake ssh: missing command" >&2
+  exit 2
+fi
+if [[ $# -eq 1 ]]; then
+  exec bash -c "$1"
+fi
+exec "$@"

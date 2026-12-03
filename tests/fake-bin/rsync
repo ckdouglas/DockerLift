@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Test double. Copies the archive tree without opening a real SSH connection.
+set -euo pipefail
+
+args=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -e)
+      shift
+      shift
+      ;;
+    -*)
+      shift
+      ;;
+    *)
+      args+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if [[ ${#args[@]} -lt 2 ]]; then
+  echo "fake rsync: need a source and a destination" >&2
+  exit 2
+fi
+
+src=${args[-2]}
+dst=${args[-1]}
+if [[ "$dst" == *:* ]]; then
+  dst=${dst#*:}
+fi
+src_real=$(readlink -f "${src%/}")
+mkdir -p "$dst"
+dst_real=$(readlink -f "$dst")
+if [[ "$src_real" == "$dst_real" ]]; then
+  # The test double runs on one machine, so the remote stage path can be
+  # the same directory. A real rsync would copy onto the other host.
+  exit 0
+fi
+cp -a "${src_real}/." "${dst_real}/"

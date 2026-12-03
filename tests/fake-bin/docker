@@ -1,0 +1,396 @@
+#!/usr/bin/env bash
+# Test double for the docker CLI. State lives in $FAKE_DOCKER_STATE/{source,dest}.
+set -euo pipefail
+
+side=${FAKE_DOCKER_SIDE:-source}
+state=${FAKE_DOCKER_STATE:?}
+log=${FAKE_DOCKER_LOG:?}
+root="${state}/${side}"
+mkdir -p "$root"
+printf 'SIDE=%s CMD=%s\n' "$side" "$*" >>"$log"
+
+if [[ $# -eq 0 ]]; then
+  echo "fake docker: missing command" >&2
+  exit 99
+fi
+
+cmd=$1
+shift
+shopt -s nullglob
+
+unhandled() {
+  echo "fake docker: unhandled ${cmd} $*" >&2
+  exit 99
+}
+
+copy_project_up() {
+  local health=${FAKE_HEALTH:-healthy}
+  local src="${state}/source/containers"
+  local container name dest_container
+  mkdir -p "${root}/containers"
+  for container in "$src"/*; do
+    [[ -d "$container" ]] || continue
+    name=$(basename "$container")
+    dest_container="${root}/containers/${name}"
+    mkdir -p "$dest_container"
+    cp -a "${container}/." "${dest_container}/"
+    if [[ -n "${FAKE_STATE_SEQ:-}" ]]; then
+      printf '%s\n' "${FAKE_STATE_SEQ//,/$'\n'}" >"${dest_container}/state_seq"
+    else
+      printf 'running|%s|0|0\n' "$health" >"${dest_container}/state"
+    fi
+    printf 'yes\n' >"${dest_container}/running"
+  done
+}
+
+compose_cmd() {
+  local -a args=("$@")
+  local i=0 sub=""
+  while ((i < ${#args[@]})); do
+    case "${args[i]}" in
+      --project-directory | -p | -f | --project-name)
+        i=$((i + 2))
+        ;;
+      --project-directory=* | -p=* | -f=*)
+        i=$((i + 1))
+        ;;
+      *)
+        sub=${args[i]}
+        break
+        ;;
+    esac
+  done
+  case "$sub" in
+    version)
+      if [[ "${args[i + 1]:-}" == --short ]]; then
+        printf '2.24.0\n'
+      else
+        printf 'Docker Compose version v2.24.0\n'
+      fi
+      ;;
+    up)
+      if [[ "${args[i + 1]:-}" == --help ]]; then
+        printf '  --pull string\n  --no-build\n'
+        return 0
+      fi
+      copy_project_up
+      ;;
+    stop)
+      local container
+      for container in "$root"/containers/*; do
+        [[ -d "$container" ]] || continue
+        printf 'no\n' >"${container}/running"
+      done
+      ;;
+    config | ps)
+      printf 'NAME\tIMAGE\tSTATUS\n'
+      ;;
+    *)
+      echo "fake docker: unknown compose subcommand '${sub}'" >&2
+      exit 99
+      ;;
+  esac
+}
+
+ps_cmd() {
+  local all=0 format="" filter="" want="" container name project running
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -a | --all)
+        all=1
+        shift
+        ;;
+      --format)
+        format=$2
+        shift 2
+        ;;
+      --filter)
+        filter=$2
+        shift 2
+        ;;
+      *)
+        unhandled "$@"
+        ;;
+    esac
+  done
+  if [[ "$filter" == label=com.docker.compose.project=* ]]; then
+    want=${filter#label=com.docker.compose.project=}
+  fi
+  local first=1
+  for container in "$root"/containers/*; do
+    [[ -d "$container" ]] || continue
+    name=$(basename "$container")
+    if [[ -n "$want" ]]; then
+      project=$(cat "${container}/project")
+      [[ "$project" == "$want" ]] || continue
+    fi
+    if ((all == 0)); then
+      running=$(cat "${container}/running")
+      [[ "$running" == yes ]] || continue
+    fi
+    if [[ "$format" == '{{.Names}}' ]]; then
+      printf '%s\n' "$name"
+    elif [[ "$format" == table* ]]; then
+      if ((first == 1)); then
+        printf 'NAMES\tIMAGE\tSTATUS\tPORTS\n'
+        first=0
+      fi
+      printf '%s\t%s\t%s\t\n' "$name" "$(cat "${container}/image")" "$(cat "${container}/psstatus")"
+    else
+      printf '  %s  |  %s  |  %s  |  \n' "$name" "$(cat "${container}/image")" "$(cat "${container}/psstatus")"
+    fi
+  done
+}
+
+inspect_cmd() {
+  local format="" name="" line=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -f)
+        format=$2
+        shift 2
+        ;;
+      *)
+        name=$1
+        shift
+        ;;
+    esac
+  done
+  local dir="${root}/containers/${name}"
+  [[ -d "$dir" ]] || {
+    echo "fake docker: no such container: ${name}" >&2
+    exit 1
+  }
+  case "$format" in
+    *project.working_dir*) cat "${dir}/workdir" ;;
+    *project.config_files*) cat "${dir}/config_files" ;;
+    *project.environment_file*) cat "${dir}/env_files" ;;
+    *depends_on*) cat "${dir}/depends" ;;
+    *compose.service*) cat "${dir}/service" ;;
+    *compose.project\"*) cat "${dir}/project" ;;
+    *Config.Image*) cat "${dir}/image" ;;
+    *.Image*) cat "${dir}/image_id" ;;
+    *range\ .Mounts* | *".Mounts"*) cat "${dir}/mounts" ;;
+    *NetworkSettings.Networks*) cat "${dir}/networks" ;;
+    *State.Health*)
+      if [[ -s "${dir}/state_seq" ]]; then
+        line=$(head -n 1 "${dir}/state_seq")
+        tail -n +2 "${dir}/state_seq" >"${dir}/state_seq.next"
+        mv "${dir}/state_seq.next" "${dir}/state_seq"
+        printf '%s\n' "$line" >"${dir}/state"
+        printf '%s\n' "$line"
+      else
+        cat "${dir}/state"
+      fi
+      ;;
+    '{{.State.Status}}')
+      if [[ $(cat "${dir}/running") == yes ]]; then
+        printf 'running\n'
+      else
+        cut -d '|' -f 1 "${dir}/state"
+      fi
+      ;;
+    *NetworkSettings.Ports*) cat "${dir}/ports" ;;
+    *)
+      echo "fake docker: unhandled inspect format: ${format}" >&2
+      exit 99
+      ;;
+  esac
+}
+
+volume_cmd() {
+  local sub=$1
+  shift
+  case "$sub" in
+    create)
+      local name=$1
+      local dir="${root}/volumes/${name}"
+      mkdir -p "${dir}/mp"
+      printf 'local\n' >"${dir}/driver"
+      printf 'null\n' >"${dir}/options"
+      printf '%s\n' "${dir}/mp" >"${dir}/mountpoint"
+      ;;
+    inspect)
+      local format="" name=""
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          -f)
+            format=$2
+            shift 2
+            ;;
+          *)
+            name=$1
+            shift
+            ;;
+        esac
+      done
+      local dir="${root}/volumes/${name}"
+      [[ -d "$dir" ]] || exit 1
+      case "$format" in
+        '{{.Driver}}') cat "${dir}/driver" ;;
+        '{{json .Options}}') cat "${dir}/options" ;;
+        '{{.Mountpoint}}') cat "${dir}/mountpoint" ;;
+        "") return 0 ;;
+        *)
+          echo "fake docker: unhandled volume format: ${format}" >&2
+          exit 99
+          ;;
+      esac
+      ;;
+    *)
+      unhandled "$sub" "$@"
+      ;;
+  esac
+}
+
+image_cmd() {
+  local sub=$1
+  shift
+  [[ "$sub" == inspect ]] || unhandled "$sub" "$@"
+  local format="" name=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -f)
+        format=$2
+        shift 2
+        ;;
+      *)
+        name=$1
+        shift
+        ;;
+    esac
+  done
+  local key dir
+  key=$(printf '%s' "$name" | tr '/:' '__')
+  dir="${root}/images/${key}"
+  [[ -d "$dir" ]] || {
+    echo "fake docker: no such image: ${name}" >&2
+    exit 1
+  }
+  case "$format" in
+    '{{.Id}}') cat "${dir}/id" ;;
+    '{{.Size}}') cat "${dir}/size" ;;
+    *)
+      echo "fake docker: unhandled image format: ${format}" >&2
+      exit 99
+      ;;
+  esac
+}
+
+network_cmd() {
+  local sub=$1
+  shift
+  case "$sub" in
+    create)
+      local name=${*: -1}
+      mkdir -p "${root}/networks/${name}"
+      printf '%s\n' "$*" >>"${root}/network-create"
+      printf 'bridge\n' >"${root}/networks/${name}/driver"
+      ;;
+    inspect)
+      local format="" name=""
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          -f)
+            format=$2
+            shift 2
+            ;;
+          *)
+            name=$1
+            shift
+            ;;
+        esac
+      done
+      local dir="${root}/networks/${name}"
+      [[ -d "$dir" ]] || exit 1
+      case "$format" in
+        *compose.project*) cat "${dir}/project" ;;
+        '{{.Driver}}') cat "${dir}/driver" ;;
+        '{{json .Options}}') cat "${dir}/options" ;;
+        '{{.Internal}}') cat "${dir}/internal" ;;
+        '{{.Attachable}}') cat "${dir}/attachable" ;;
+        *IPAM.Config*) cat "${dir}/ipam" ;;
+        "") return 0 ;;
+        *)
+          echo "fake docker: unhandled network format: ${format}" >&2
+          exit 99
+          ;;
+      esac
+      ;;
+    *)
+      unhandled "$sub" "$@"
+      ;;
+  esac
+}
+
+save_cmd() {
+  local out=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -o)
+        out=$2
+        shift 2
+        ;;
+      *)
+        shift
+        ;;
+    esac
+  done
+  [[ -n "$out" ]] || exit 1
+  local tmp
+  tmp=$(mktemp -d)
+  printf 'fake\n' >"${tmp}/manifest.json"
+  tar -cf "$out" -C "$tmp" manifest.json
+  rm -rf "$tmp"
+}
+
+load_cmd() {
+  local path=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -i)
+        path=$2
+        shift 2
+        ;;
+      *)
+        shift
+        ;;
+    esac
+  done
+  [[ -f "$path" ]] || {
+    echo "fake docker: image archive missing: ${path}" >&2
+    exit 1
+  }
+}
+
+stop_cmd() {
+  local name
+  for name in "$@"; do
+    [[ -d "${root}/containers/${name}" ]] || {
+      echo "fake docker: no such container: ${name}" >&2
+      exit 1
+    }
+    printf 'no\n' >"${root}/containers/${name}/running"
+  done
+}
+
+info_cmd() {
+  if [[ "${1:-}" == -f ]]; then
+    printf '/\n'
+    return 0
+  fi
+}
+
+case "$cmd" in
+  info) info_cmd "$@" ;;
+  compose) compose_cmd "$@" ;;
+  ps) ps_cmd "$@" ;;
+  inspect) inspect_cmd "$@" ;;
+  volume) volume_cmd "$@" ;;
+  image) image_cmd "$@" ;;
+  network) network_cmd "$@" ;;
+  save) save_cmd "$@" ;;
+  load) load_cmd "$@" ;;
+  stop) stop_cmd "$@" ;;
+  *) unhandled "$@" ;;
+esac
