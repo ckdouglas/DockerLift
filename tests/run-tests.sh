@@ -356,7 +356,7 @@ unit_windows_paths
 
 sudo -n true
 
-echo "multiple Compose projects stop nothing"
+echo "multiple Compose projects are planned, then stop nothing when discovery fails"
 new_case migmulti
 mkdir -p "${STATE}/source/containers/app-one" "${STATE}/source/containers/app-two"
 printf 'one\n' >"${STATE}/source/containers/app-one/project"
@@ -364,7 +364,8 @@ printf 'two\n' >"${STATE}/source/containers/app-two/project"
 MIGRATE_MATCH=app
 run_script
 assert_rc 1
-grep -q 'multiple Compose projects' "$ERR" || fail "multiple-project message"
+grep -q 'multiple Compose projects' "$OUT" || fail "multiple-project message"
+grep -q 'Each project will be migrated in full' "$OUT" || fail "multiple-project plan"
 assert_no_stop
 
 echo "anonymous volume stops nothing"

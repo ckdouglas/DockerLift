@@ -5,7 +5,8 @@
 #   1. Ask for a container name or keyword.
 #   2. Search running and stopped containers on Server A.
 #   3. Show the matches.
-#   4. Identify their Compose project and service dependencies.
+#   4. Identify every matched Compose project and its service dependencies.
+#      A keyword that matches more than one project migrates each project.
 #   5. Discover containers, named volumes, bind mounts, networks,
 #      Compose files, environment files, and images.
 #   6. Stop only that Compose project.
@@ -24,7 +25,6 @@
 # MIGRATE_VERBOSE=1.
 set -Eeuo pipefail
 
-DEFAULT_DEST_ROOT=/opt/docker-migrations
 HEALTH_TIMEOUT_DEFAULT=90
 HOST_OS=linux
 BACKUP_ROOT=/var/backups
@@ -35,8 +35,15 @@ VERBOSE=0
 # Traces use fd 3 so they stay visible when a command's own stderr is captured.
 exec 3>&2
 
+# Projects that finished migrating in this run. Later failures name them.
+COMPLETED_PROJECTS=()
+
 die() {
   printf 'ERROR: %s\n' "$*" >&2
+  if ((${#COMPLETED_PROJECTS[@]} > 0)); then
+    printf 'These projects were already migrated and left stopped on Server A:\n' >&2
+    printf '  %s\n' "${COMPLETED_PROJECTS[@]}" >&2
+  fi
   exit 1
 }
 
@@ -123,11 +130,15 @@ Docker Compose cold migration
 Usage: docker-compose-cold-migration.sh [--verbose]
 
 Run it on Linux as root, or on Windows from Git Bash. The script asks for a
-container keyword, migrates that container's whole Compose project to Server
-B, and checks that the project is actually up. Server B can be Linux or Windows.
+container keyword, migrates every matching Compose project to Server B, and
+checks that each project is actually up. A keyword that matches more than one
+project migrates each of those projects, one at a time. Server B can be Linux
+or Windows. On Linux, Server B can be root, or a user who can run Docker.
+A non-root user stores the backup and project under that user's home directory.
 
 Server A is stopped and left in place. The backup is kept until you delete it.
-On Linux it is under /var/backups. On Windows it is under ProgramData.
+On Linux it is under /var/backups when Server A is root. On Windows it is under
+ProgramData.
 
 Options:
   -v, --verbose   Print each docker, ssh, rsync, and tar command, and trace
@@ -336,6 +347,10 @@ on_err() {
   if [[ -n "${STAGE:-}" && -d "${STAGE}" ]]; then
     printf 'Source backup kept: %s\n' "$STAGE" >&2
   fi
+  if ((${#COMPLETED_PROJECTS[@]} > 0)); then
+    printf 'These projects were already migrated and left stopped on Server A:\n' >&2
+    printf '  %s\n' "${COMPLETED_PROJECTS[@]}" >&2
+  fi
   if [[ -n "${WORKDIR_REAL:-}" && -n "${PROJECT:-}" && ${#REL_CONFIGS[@]} -gt 0 ]]; then
     printf 'Rollback:\n' >&2
     print_rollback >&2 || true
@@ -378,6 +393,45 @@ require_same_layout_or_absolute() {
   if ! path_in_compose_files "$path"; then
     die "${kind} '${path}' is outside the project and is not written as an absolute path in the Compose files. Refusing to place the project at '${DEST_PROJECT}' because a relative path would point somewhere else. Use destination '${WORKDIR_REAL}', or change the Compose file to an absolute path."
   fi
+}
+
+# Drop discovered resources so the next Compose project starts empty.
+reset_project_state() {
+  local key
+  STOPPED=0
+  STAGE=
+  WORKDIR=
+  WORKDIR_REAL=
+  DEST_PROJECT=
+  REMOTE_STAGE=
+  CONFIG_FILES=
+  ENV_LABEL=
+  REL_CONFIGS=()
+  VOLUME_LIST=()
+  BIND_PROJECT_REL=()
+  BIND_ABSOLUTE=()
+  BIND_RESOLVED=()
+  ENV_INSIDE=()
+  ENV_OUTSIDE=()
+  IMAGE_LIST=()
+  NET_REQUIRED=()
+  NET_PLAIN=()
+  NET_NAMES=()
+  PROJECT_CONTAINERS=()
+  MUST_RUN=()
+  COMPOSE_FILE_ARGS=()
+  CONFIG_REAL=()
+  for key in "${!VOLUME_MP[@]}"; do unset "VOLUME_MP[$key]"; done
+  for key in "${!IMAGE_ID[@]}"; do unset "IMAGE_ID[$key]"; done
+  for key in "${!SERVICE_OF[@]}"; do unset "SERVICE_OF[$key]"; done
+  for key in "${!DEPENDS_OF[@]}"; do unset "DEPENDS_OF[$key]"; done
+  for key in "${!ENV_SEEN[@]}"; do unset "ENV_SEEN[$key]"; done
+  for key in "${!NET_DRIVER[@]}"; do unset "NET_DRIVER[$key]"; done
+  for key in "${!NET_KIND[@]}"; do unset "NET_KIND[$key]"; done
+  for key in "${!NET_INTERNAL[@]}"; do unset "NET_INTERNAL[$key]"; done
+  for key in "${!NET_ATTACHABLE[@]}"; do unset "NET_ATTACHABLE[$key]"; done
+  for key in "${!NET_SUBNET[@]}"; do unset "NET_SUBNET[$key]"; done
+  for key in "${!NET_GATEWAY[@]}"; do unset "NET_GATEWAY[$key]"; done
 }
 
 df_avail() {
@@ -572,17 +626,25 @@ probe_destination() {
   local line
   line=$(remote bash -s <<'EOF'
 case $(uname -s) in
-  Linux) printf 'linux\t/var/backups\n' ;;
-  MINGW*|MSYS*|CYGWIN*) printf 'windows\t%s\n' "${PROGRAMDATA:-/c/ProgramData}/docker-compose-migration" ;;
+  Linux)
+    if [[ $(id -u) -eq 0 ]]; then
+      printf 'linux\t/var/backups\t/opt/docker-migrations\t0\n'
+    else
+      printf 'linux\t%s\t%s\t%s\n' "${HOME}/docker-compose-migration" "${HOME}/docker-migrations" "$(id -u)"
+    fi
+    ;;
+  MINGW*|MSYS*|CYGWIN*)
+    printf 'windows\t%s\tC:/docker-migrations\t0\n' "${PROGRAMDATA:-/c/ProgramData}/docker-compose-migration"
+    ;;
   *) echo "Destination OS is not supported: $(uname -s)" >&2; exit 1 ;;
 esac
 EOF
 ) || die "Could not detect the destination operating system."
-  DEST_OS=${line%%$'\t'*}
-  DEST_BACKUP_ROOT=${line#*$'\t'}
+  IFS=$'\t' read -r DEST_OS DEST_BACKUP_ROOT DEST_DEFAULT_ROOT DEST_UID <<<"$line"
+  [[ -n "${DEST_OS:-}" && -n "${DEST_BACKUP_ROOT:-}" && -n "${DEST_DEFAULT_ROOT:-}" && "${DEST_UID:-}" =~ ^[0-9]+$ ]] || \
+    die "Could not detect the destination operating system."
   case "$DEST_OS" in
-    linux) DEST_DEFAULT_ROOT=$DEFAULT_DEST_ROOT ;;
-    windows) DEST_DEFAULT_ROOT=C:/docker-migrations ;;
+    linux | windows) ;;
     *) die "Could not detect the destination operating system." ;;
   esac
 }
@@ -602,9 +664,8 @@ write_destination_preflight() {
     echo 'for c in docker tar gzip sha256sum awk grep find mkdir timeout df; do command -v "$c" >/dev/null 2>&1 || { echo "Destination is missing command: $c" >&2; exit 1; }; done'
     echo 'case $(uname -s) in'
     echo '  Linux)'
-    echo '    [[ $(id -u) -eq 0 ]] || { echo "Destination SSH user must be root." >&2; exit 1; }'
     echo '    tar --version | head -1 | grep -q "GNU tar" || { echo "GNU tar is required on the destination." >&2; exit 1; }'
-    echo '    BACKUP_ROOT=/var/backups'
+    printf '    BACKUP_ROOT=%q\n' "$DEST_BACKUP_ROOT"
     echo '    ;;'
     echo '  MINGW*|MSYS*|CYGWIN*)'
     echo '    tar --version | head -1 | grep -Eq "GNU tar|bsdtar" || { echo "GNU tar or bsdtar is required on the destination." >&2; exit 1; }'
@@ -612,8 +673,8 @@ write_destination_preflight() {
     echo '    ;;'
     echo '  *) echo "Destination OS is not supported: $(uname -s)" >&2; exit 1 ;;'
     echo 'esac'
-    echo 'mkdir -p "$BACKUP_ROOT"'
-    echo 'docker info >/dev/null'
+    echo 'mkdir -p "$BACKUP_ROOT" || { echo "Cannot create destination backup directory ${BACKUP_ROOT}." >&2; exit 1; }'
+    echo 'docker info >/dev/null || { echo "Destination user cannot run Docker. Add this user to the docker group." >&2; exit 1; }'
     echo 'ver=$(docker compose version --short)'
     echo '[[ "$ver" =~ ^([0-9]+)\.([0-9]+) ]] || { echo "Destination Docker Compose v2.13+ is required (found: $ver)." >&2; exit 1; }'
     echo 'major=${BASH_REMATCH[1]}'
@@ -623,6 +684,8 @@ write_destination_preflight() {
     printf 'DEST=%q\n' "$DEST_PROJECT"
     printf 'PROJECT=%q\n' "$PROJECT"
     cat <<'EOF'
+dest_parent=$(dirname "$DEST")
+mkdir -p "$dest_parent" || { echo "Cannot create ${dest_parent}. Choose a project directory this user can write." >&2; exit 1; }
 if [[ -e "$DEST" ]]; then
   [[ -d "$DEST" ]] || { echo "Destination exists and is not a directory." >&2; exit 1; }
   if [[ -n $(find "$DEST" -mindepth 1 -maxdepth 1 -print -quit) ]]; then
@@ -705,19 +768,15 @@ else
   sha256sum -c --quiet SHA256SUMS
 fi
 tar_owner=()
-help=$(tar --help 2>&1 || true)
-if grep -q numeric-owner <<<"$help"; then
-  tar_owner=(--numeric-owner)
-fi
-restore_volume_archive() {
-  local volume=$1 archive=$2 mountpoint helper img bind
-  local -a imgs=()
-  mountpoint=$(docker volume inspect -f '{{.Mountpoint}}' "$volume")
-  if [[ -n "$mountpoint" && -d "$mountpoint" ]]; then
-    tar "${tar_owner[@]}" -C "$mountpoint" -xzpf "$archive"
-    return
+if [[ $(id -u) -eq 0 ]]; then
+  help=$(tar --help 2>&1 || true)
+  if grep -q numeric-owner <<<"$help"; then
+    tar_owner=(--numeric-owner)
   fi
-  helper=
+fi
+tar_helper_image() {
+  local img
+  local -a imgs=()
   if mapfile -t imgs < <(docker image ls --format '{{.Repository}}:{{.Tag}}' 2>/dev/null); then
     :
   fi
@@ -726,19 +785,48 @@ restore_volume_archive() {
     [[ -n "$img" && "$img" != "<none>:<none>" ]] || continue
     docker image inspect "$img" >/dev/null 2>&1 || continue
     if docker run --rm --entrypoint tar "$img" --version >/dev/null 2>&1; then
-      helper=$img
-      break
+      printf '%s\n' "$img"
+      return 0
     fi
   done
-  [[ -n "$helper" ]] || { echo "Volume '${volume}' is not on a host directory, and no local image contains tar. Keep busybox or alpine locally. This script does not pull images." >&2; exit 1; }
+  return 1
+}
+backup_mount() {
   if command -v cygpath >/dev/null 2>&1; then
-    bind=$(cygpath -w "$PWD")
+    cygpath -w "$PWD"
   else
-    bind=$PWD
+    printf '%s\n' "$PWD"
   fi
+}
+restore_host_archive() {
+  local archive=$1 helper bind
+  if [[ $(id -u) -eq 0 ]]; then
+    tar "${tar_owner[@]}" -C / -xzpf "$archive"
+    return
+  fi
+  [[ $(uname -s) == Linux ]] || { echo "Restoring ${archive} onto an absolute path requires root on this destination." >&2; exit 1; }
+  helper=$(tar_helper_image) || { echo "No local image contains tar. Keep busybox or alpine on Server B. This script does not pull images." >&2; exit 1; }
+  bind=$(backup_mount)
+  # The Docker daemon writes the host path as root and keeps archived owners.
+  docker run --rm --entrypoint tar \
+    -v /:/host \
+    -v "${bind}:/backup:ro" \
+    "$helper" -C /host -xzpf "/backup/${archive}"
+}
+restore_volume_archive() {
+  local volume=$1 archive=$2 mountpoint helper bind
+  mountpoint=$(docker volume inspect -f '{{.Mountpoint}}' "$volume")
+  # A normal user cannot write Docker's volume directory. Root inside a
+  # container can, and it keeps the archived file owners.
+  if [[ $(id -u) -eq 0 && -n "$mountpoint" && -d "$mountpoint" ]]; then
+    tar "${tar_owner[@]}" -C "$mountpoint" -xzpf "$archive"
+    return
+  fi
+  helper=$(tar_helper_image) || { echo "Volume '${volume}' is not on a host directory, and no local image contains tar. Keep busybox or alpine locally. This script does not pull images." >&2; exit 1; }
+  bind=$(backup_mount)
   docker run --rm --entrypoint tar \
     -v "${volume}:/volume" \
-    -v "${bind}:/backup" \
+    -v "${bind}:/backup:ro" \
     "$helper" -C /volume -xzf "/backup/${archive}"
 }
 
@@ -827,8 +915,10 @@ if [[ -s BINDS.tsv ]]; then
         tar "${tar_owner[@]}" -C "$DEST" -xzpf "binds/bind-${index}.tar.gz"
         ;;
       absolute)
-        mkdir -p "$(dirname "$bindpath")"
-        tar "${tar_owner[@]}" -C / -xzpf "binds/bind-${index}.tar.gz"
+        if [[ $(id -u) -eq 0 ]]; then
+          mkdir -p "$(dirname "$bindpath")"
+        fi
+        restore_host_archive "binds/bind-${index}.tar.gz"
         ;;
       *)
         echo "Unknown bind kind '${kind}'." >&2
@@ -842,8 +932,10 @@ if [[ -s ENVFILES.tsv ]]; then
   while IFS=$'\t' read -r index envpath || [[ -n "${index:-}" ]]; do
     [[ -n "${index:-}" ]] || continue
     assert_safe "env/env-${index}.tar.gz"
-    mkdir -p "$(dirname "$envpath")"
-    tar "${tar_owner[@]}" -C / -xzpf "env/env-${index}.tar.gz"
+    if [[ $(id -u) -eq 0 ]]; then
+      mkdir -p "$(dirname "$envpath")"
+    fi
+    restore_host_archive "env/env-${index}.tar.gz"
   done <ENVFILES.tsv
 fi
 
@@ -1082,13 +1174,31 @@ main() {
     fi
     MATCH_PROJECTS["$p"]=1
   done
-  if ((${#MATCH_PROJECTS[@]} != 1)); then
-    echo "The keyword matched containers from multiple Compose projects:" >&2
-    printf '  %s\n' "${!MATCH_PROJECTS[@]}" >&2
-    die "Use a more specific keyword so only one Compose project is selected."
+  mapfile -t PROJECTS < <(printf '%s\n' "${!MATCH_PROJECTS[@]}" | LC_ALL=C sort)
+  for PROJECT in "${PROJECTS[@]}"; do
+    [[ "$PROJECT" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || die "Unusual Compose project name '${PROJECT}'. Manual review required."
+  done
+  if ((${#PROJECTS[@]} > 1)); then
+    echo
+    echo "The keyword matched containers from multiple Compose projects:"
+    printf '  %s\n' "${PROJECTS[@]}"
+    echo "Each project will be migrated in full, one at a time, in the order above."
+    echo "Containers in those projects are included even when the keyword did not match their names."
+    echo "Server B is asked once. Each project then asks for its own directory and a separate YES."
+    if [[ -n "${MIGRATE_DEST_PROJECT:-}" ]]; then
+      die "MIGRATE_DEST_PROJECT applies to one project. Unset it so each project is placed in its own directory."
+    fi
   fi
-  PROJECT="${!MATCH_PROJECTS[*]}"
-  [[ "$PROJECT" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || die "Unusual Compose project name '${PROJECT}'. Manual review required."
+
+  project_index=0
+  MIGRATED_NOTES=()
+  for PROJECT in "${PROJECTS[@]}"; do
+    project_index=$((project_index + 1))
+    reset_project_state
+    if ((${#PROJECTS[@]} > 1)); then
+      echo
+      log "Compose project ${project_index} of ${#PROJECTS[@]}: ${PROJECT}"
+    fi
 
   log "4. Identifying Compose project and dependencies"
   mapfile -t PROJECT_CONTAINERS < <(
@@ -1356,25 +1466,42 @@ main() {
   compose_invoke config >/dev/null
 
   echo
-  if [[ -n "${MIGRATE_SSH_TARGET:-}" ]]; then
+  if [[ -n "${SSH_TARGET:-}" ]]; then
+    log "Using Server B ${SSH_TARGET} port ${SSH_PORT}."
+  elif [[ -n "${MIGRATE_SSH_TARGET:-}" ]]; then
     SSH_TARGET=$MIGRATE_SSH_TARGET
   else
     read -r -p "Destination SSH target (Server B, e.g. root@192.0.2.20): " SSH_TARGET
   fi
   [[ "$SSH_TARGET" =~ ^[A-Za-z0-9._-]+@[A-Za-z0-9.:-]+$ ]] || die "Invalid SSH target."
-  if [[ -v MIGRATE_SSH_PORT ]]; then
-    SSH_PORT=${MIGRATE_SSH_PORT:-22}
-  elif [[ -n "${MIGRATE_SSH_TARGET:-}" ]]; then
-    SSH_PORT=22
-  else
-    read -r -p "Destination SSH port [22]: " SSH_PORT
-    SSH_PORT=${SSH_PORT:-22}
+  if [[ -z "${SSH_PORT:-}" ]]; then
+    if [[ -v MIGRATE_SSH_PORT ]]; then
+      SSH_PORT=${MIGRATE_SSH_PORT:-22}
+    elif [[ -n "${MIGRATE_SSH_TARGET:-}" ]]; then
+      SSH_PORT=22
+    else
+      read -r -p "Destination SSH port [22]: " SSH_PORT
+      SSH_PORT=${SSH_PORT:-22}
+    fi
   fi
   [[ "$SSH_PORT" =~ ^[0-9]+$ ]] || die "Invalid SSH port."
   ((SSH_PORT >= 1 && SSH_PORT <= 65535)) || die "Invalid SSH port."
   SSH_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=accept-new \
     -o ServerAliveInterval=30 -o ServerAliveCountMax=4 -p "$SSH_PORT")
   probe_destination
+  if [[ "$DEST_OS" == linux && "$DEST_UID" != 0 ]]; then
+    log "Server B user is uid ${DEST_UID}, not root."
+    log "Backup directory: ${DEST_BACKUP_ROOT}"
+    log "Default project directory: ${DEST_DEFAULT_ROOT}/${PROJECT}"
+    if ((${#BIND_ABSOLUTE[@]} > 0)); then
+      log "Absolute bind mounts are restored through Docker:"
+      printf '  %s\n' "${BIND_ABSOLUTE[@]}"
+    fi
+    if ((${#ENV_OUTSIDE[@]} > 0)); then
+      log "Environment files outside the project are restored through Docker:"
+      printf '  %s\n' "${ENV_OUTSIDE[@]}"
+    fi
+  fi
   if [[ -n "${MIGRATE_DEST_PROJECT:-}" ]]; then
     DEST_PROJECT=$MIGRATE_DEST_PROJECT
   elif [[ -n "${MIGRATE_SSH_TARGET:-}" ]]; then
@@ -1590,6 +1717,10 @@ main() {
     echo "Source project '${PROJECT}' is stopped and was not deleted."
     echo "Rollback:"
     print_rollback
+    if ((${#COMPLETED_PROJECTS[@]} > 0)); then
+      echo "These projects were already migrated and left stopped on Server A:"
+      printf '  %s\n' "${COMPLETED_PROJECTS[@]}"
+    fi
     echo "The backup is kept until you delete it."
     exit 2
   fi
@@ -1614,6 +1745,14 @@ main() {
   echo "2. Verify DNS, firewall, reverse-proxy settings, and external dependencies."
   echo "3. Do not start Server A again until you mean to roll back or have cut over."
   echo "4. This script does not delete source containers, source volumes, or either backup."
+    COMPLETED_PROJECTS+=("$PROJECT")
+    MIGRATED_NOTES+=("${PROJECT}  backup ${STAGE}  ->  ${SSH_TARGET}:${DEST_PROJECT}")
+  done
+  if ((${#PROJECTS[@]} > 1)); then
+    echo
+    echo "Migrated ${#PROJECTS[@]} Compose projects. Each source project is stopped and was not deleted."
+    printf '  %s\n' "${MIGRATED_NOTES[@]}"
+  fi
 }
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
