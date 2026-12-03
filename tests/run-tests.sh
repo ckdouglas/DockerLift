@@ -350,9 +350,65 @@ set -e
 [[ "$rc" -eq 1 ]] || fail "unknown flag exit ${rc}"
 grep -q 'Unexpected arguments' "${TMPDIR:-/tmp}/mig-bad-flag.err" || fail "unknown flag message"
 
+unit_destination_permission() {
+  local tmp parent err rc
+  if [[ $(id -u) -eq 0 ]]; then
+    echo "already root; skipping destination permission check"
+    return
+  fi
+  tmp=$(mktemp -d)
+  parent=${tmp}/locked
+  err=${tmp}/err
+  mkdir -p "$parent"
+  chmod a-w "$parent"
+  set +e
+  bash -c 'source "$1"; emit_destination_writable_check' bash "$SCRIPT" \
+    | DEST="${parent}/motorsiot" bash -s >"${tmp}/out" 2>"$err"
+  rc=$?
+  set -e
+  [[ "$rc" -ne 0 ]] || fail "unwritable parent was accepted"
+  grep -q 'not writable by this user' "$err" || fail "unwritable parent message"
+  [[ ! -e "${parent}/motorsiot" ]] || fail "unwritable parent created the project directory"
+  chmod u+w "$parent"
+  mkdir -p "${parent}/owned"
+  chmod a-w "${parent}/owned"
+  set +e
+  bash -c 'source "$1"; emit_destination_writable_check' bash "$SCRIPT" \
+    | DEST="${parent}/owned" bash -s >"${tmp}/out" 2>"$err"
+  rc=$?
+  set -e
+  [[ "$rc" -ne 0 ]] || fail "unwritable destination was accepted"
+  grep -q 'Destination directory is not writable' "$err" || fail "unwritable destination message"
+  chmod u+w "${parent}/owned"
+  set +e
+  bash -c 'source "$1"; emit_destination_writable_check' bash "$SCRIPT" \
+    | DEST="${parent}/motorsiot" bash -s >"${tmp}/out" 2>"$err"
+  rc=$?
+  set -e
+  [[ "$rc" -eq 0 ]] || fail "writable parent was refused: $(cat "$err")"
+  set +e
+  bash -c 'source "$1"; emit_destination_writable_check' bash "$SCRIPT" \
+    | DEST="${parent}/nested/motorsiot" bash -s >"${tmp}/out" 2>"$err"
+  rc=$?
+  set -e
+  [[ "$rc" -eq 0 ]] || fail "missing parent under a writable directory was refused: $(cat "$err")"
+  [[ -d "${parent}/nested" ]] || fail "missing parent was not created"
+  touch "${parent}/not-a-directory"
+  set +e
+  bash -c 'source "$1"; emit_destination_writable_check' bash "$SCRIPT" \
+    | DEST="${parent}/not-a-directory/project" bash -s >"${tmp}/out" 2>"$err"
+  rc=$?
+  set -e
+  [[ "$rc" -ne 0 ]] || fail "file used as a parent directory was accepted"
+  grep -q 'Cannot create' "$err" || fail "file parent message"
+  rm -rf "$tmp"
+}
+
 echo "unit: parser, bind classification, overlap"
 unit_parser_and_classify
 unit_windows_paths
+echo "unit: destination directory permissions"
+unit_destination_permission
 
 sudo -n true
 
@@ -406,6 +462,23 @@ MIGRATE_MATCH=box
 run_script
 assert_rc 1
 grep -q 'not running the current' "$ERR" || fail "tag mismatch message"
+assert_no_stop
+
+echo "destination the SSH user cannot create stops nothing"
+new_case migdest
+proj=${WORK}/proj
+write_compose "$proj"
+printf 'TOKEN=abc\n' >"${proj}/.env"
+add_image nginx:1.25 sha256:abc
+add_container box migdest "$proj" "${proj}/compose.yaml" nginx:1.25 sha256:abc web '<no value>' "$(readlink -f "${proj}/.env")"
+MIGRATE_MATCH=box
+MIGRATE_SSH_TARGET=root@127.0.0.1
+touch "${WORK}/not-a-directory"
+MIGRATE_DEST_PROJECT="${WORK}/not-a-directory/project"
+run_script
+assert_rc 1
+grep -q 'Cannot create' "$ERR" || fail "destination create message"
+grep -q 'Destination preflight failed' "$ERR" || fail "preflight failure was not reported"
 assert_no_stop
 
 echo "custom external network must already exist"

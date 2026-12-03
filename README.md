@@ -28,12 +28,20 @@ On Linux, run the script as root. On Windows, run it from Git Bash. Docker Deskt
 - tar (GNU tar on Linux, GNU tar or bsdtar on Windows), sha256sum, and SSH
 - `flock` on Linux, so two migrations of the same project cannot run at once
 - rsync when it is installed; otherwise the backup is copied with tar over SSH
-- On Linux, SSH to Server B as root, or as a user who can run Docker, using a key (`BatchMode`, no password prompt). A non-root user keeps the backup and the default project directory under that user's home. Absolute bind mounts and environment files outside the project are written by the Docker daemon
+- On Linux, SSH to Server B as root, or as a user in the `docker` group, using a key (`BatchMode`, no password prompt)
 - On Windows, SSH to a user who can run Docker, with bash on that user's PATH
 
-The Linux backup is kept in `/var/backups`. The Windows backup is kept under `%ProgramData%\docker-compose-migration`, or under your home directory if that folder is not writable. Docker Desktop stores named volumes inside its Linux VM, so volume copy uses a local image that contains `tar`, such as busybox or alpine. The script does not pull that image.
+The Linux backup on Server A is kept in `/var/backups`. The Windows backup is kept under `%ProgramData%\docker-compose-migration`, or under your home directory if that folder is not writable. Docker Desktop stores named volumes inside its Linux VM, so volume copy uses a local image that contains `tar`, such as busybox or alpine. The script does not pull that image.
 
-Server B's project directory must be missing or empty, and it must not already have a Compose project or named volume with the same name. External networks that use a custom driver or custom options must already exist on Server B. Plain bridge networks are created if they are missing. The default project directory is `/opt/docker-migrations/<project>` on Linux and `C:/docker-migrations/<project>` on Windows.
+## Server B
+
+The script connects with a key and never asks for a password. `ssh -o BatchMode=yes user@server-b 'docker info >/dev/null'` must succeed before you start.
+
+On Linux, the SSH user is root or a member of the `docker` group. After adding the group, open a new SSH session so the membership applies. Root keeps the Server B backup in `/var/backups` and uses `/opt/docker-migrations/<project>` as the default project directory. Any other user keeps the backup in `~/docker-compose-migration` and uses `~/docker-migrations/<project>`.
+
+The project directory must be missing or empty, and that user must be able to create files in it. For a path such as `/opt/motorsiot`, create it and change its owner to the SSH user before you start. The script checks that before it stops anything on Server A. If the directory already contains a file or subdirectory, the preflight names that entry and stops. Move it aside, or pick another directory. Server B must not already have a Compose project or named volume with the same name.
+
+Absolute bind mounts and environment files outside the project are written to the same path by the Docker daemon. Each of those paths must be missing, or an empty directory. Named volumes are restored through Docker too, so Server B needs a local image that contains `tar`. External networks that use a custom driver or custom options must already exist. Plain bridge networks are created if they are missing. On Windows the default project directory is `C:/docker-migrations/<project>`.
 
 ## Run
 
@@ -45,9 +53,9 @@ sudo bash ./docker-compose-cold-migration.sh --verbose
 You will be asked for:
 
 - a container name or keyword
-- the Server B SSH target, such as `root@192.0.2.20`
+- the Server B SSH target, such as `root@192.0.2.20` or `ops@192.0.2.20`
 - the SSH port (default 22)
-- the project directory on Server B (default `/opt/docker-migrations/<project>` on Linux, `C:/docker-migrations/<project>` on Windows)
+- the project directory on Server B. The suggested path is `/opt/docker-migrations/<project>` for root, `~/docker-migrations/<project>` for any other Linux user, and `C:/docker-migrations/<project>` on Windows
 
 Type `YES` to stop the project and start the copy. Any other answer cancels before anything is stopped.
 
@@ -62,7 +70,7 @@ IPv6 literals are not accepted as the SSH host. Use a hostname.
 - Compose files and the rest of the project directory, including `.env`
 - Environment files referenced by `env_file`, including ones outside the project directory
 - Named volumes that use the local driver with no extra options
-- Bind mounts. Mounts inside the project directory are restored under the new project path. Mounts outside it are restored to the same absolute path
+- Bind mounts. Mounts inside the project directory are restored under the new project path. Mounts outside it are restored to the same absolute path. A non-root SSH user writes those paths through the Docker daemon
 - The images the containers are actually running
 
 In-project bind data is stored once, in the bind archive, not again inside the project archive. `tmpfs` mounts and the Docker socket are not copied. Compose recreates `tmpfs`, and Server B already has its own Docker socket.

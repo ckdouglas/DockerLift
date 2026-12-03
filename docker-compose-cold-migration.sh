@@ -133,8 +133,12 @@ Run it on Linux as root, or on Windows from Git Bash. The script asks for a
 container keyword, migrates every matching Compose project to Server B, and
 checks that each project is actually up. A keyword that matches more than one
 project migrates each of those projects, one at a time. Server B can be Linux
-or Windows. On Linux, Server B can be root, or a user who can run Docker.
-A non-root user stores the backup and project under that user's home directory.
+or Windows. On Linux, Server B can be root, or a user in the docker group.
+A non-root user's backup is ~/docker-compose-migration and the default project
+directory is ~/docker-migrations/<project>. That directory must be empty and
+writable by the SSH user. A path outside that user's home, such as
+/opt/<project>, must already exist and be owned by that user. This is checked
+before Server A is stopped. Absolute bind mounts are restored through Docker.
 
 Server A is stopped and left in place. The backup is kept until you delete it.
 On Linux it is under /var/backups when Server A is root. On Windows it is under
@@ -639,7 +643,7 @@ case $(uname -s) in
   *) echo "Destination OS is not supported: $(uname -s)" >&2; exit 1 ;;
 esac
 EOF
-) || die "Could not detect the destination operating system."
+) || die "Could not detect the destination operating system. SSH to Server B must accept a key with no password prompt."
   IFS=$'\t' read -r DEST_OS DEST_BACKUP_ROOT DEST_DEFAULT_ROOT DEST_UID <<<"$line"
   [[ -n "${DEST_OS:-}" && -n "${DEST_BACKUP_ROOT:-}" && -n "${DEST_DEFAULT_ROOT:-}" && "${DEST_UID:-}" =~ ^[0-9]+$ ]] || \
     die "Could not detect the destination operating system."
@@ -647,6 +651,46 @@ EOF
     linux | windows) ;;
     *) die "Could not detect the destination operating system." ;;
   esac
+}
+
+# Printed into a script that runs on Server B. Its shell variables must stay literal.
+# shellcheck disable=SC2016
+write_remote_stage_setup() {
+  echo 'set -euo pipefail'
+  if ((VERBOSE)); then
+    echo 'PS4="[remote] + "'
+    echo 'set -x'
+  fi
+  echo 'stage=$1'
+  echo 'DEST=$2'
+  echo 'mkdir -p "$stage" || { echo "Cannot create destination backup directory ${stage}." >&2; exit 1; }'
+  emit_destination_writable_check
+  echo 'mkdir -p "$DEST" || { echo "Cannot create ${DEST}. Create it and change its owner to this user, or choose a directory this user can write." >&2; exit 1; }'
+}
+
+# Printed into a script that runs on Server B. DEST must already be set there.
+# shellcheck disable=SC2016
+emit_destination_writable_check() {
+  cat <<'EOF'
+dest_parent=$(dirname "$DEST")
+if [[ -d "$DEST" ]]; then
+  if [[ ! -w "$DEST" || ! -x "$DEST" ]]; then
+    echo "Destination directory is not writable by this user: ${DEST}. Change its owner, or choose a directory this user can write." >&2
+    exit 1
+  fi
+elif [[ ! -e "$DEST" ]]; then
+  if [[ ! -d "$dest_parent" ]]; then
+    mkdir -p "$dest_parent" || {
+      echo "Cannot create ${DEST}. Create that directory and change its owner to this user, or choose a directory this user can write." >&2
+      exit 1
+    }
+  fi
+  if [[ ! -w "$dest_parent" || ! -x "$dest_parent" ]]; then
+    echo "Cannot create ${DEST}. ${dest_parent} is not writable by this user. Create ${DEST} and change its owner to this user, or choose a directory this user can write." >&2
+    exit 1
+  fi
+fi
+EOF
 }
 
 # The generated file is a script for Server B. Its shell variables must stay literal.
@@ -674,7 +718,7 @@ write_destination_preflight() {
     echo '  *) echo "Destination OS is not supported: $(uname -s)" >&2; exit 1 ;;'
     echo 'esac'
     echo 'mkdir -p "$BACKUP_ROOT" || { echo "Cannot create destination backup directory ${BACKUP_ROOT}." >&2; exit 1; }'
-    echo 'docker info >/dev/null || { echo "Destination user cannot run Docker. Add this user to the docker group." >&2; exit 1; }'
+    echo 'docker info >/dev/null || { echo "Destination user cannot run Docker. Add this user to the docker group, then open a new SSH session so the group applies." >&2; exit 1; }'
     echo 'ver=$(docker compose version --short)'
     echo '[[ "$ver" =~ ^([0-9]+)\.([0-9]+) ]] || { echo "Destination Docker Compose v2.13+ is required (found: $ver)." >&2; exit 1; }'
     echo 'major=${BASH_REMATCH[1]}'
@@ -683,16 +727,26 @@ write_destination_preflight() {
     echo 'docker compose up --help | grep -q -- "--pull" || { echo "Destination Compose does not support up --pull." >&2; exit 1; }'
     printf 'DEST=%q\n' "$DEST_PROJECT"
     printf 'PROJECT=%q\n' "$PROJECT"
+    emit_destination_writable_check
     cat <<'EOF'
-dest_parent=$(dirname "$DEST")
-mkdir -p "$dest_parent" || { echo "Cannot create ${dest_parent}. Choose a project directory this user can write." >&2; exit 1; }
-if [[ -e "$DEST" ]]; then
-  [[ -d "$DEST" ]] || { echo "Destination exists and is not a directory." >&2; exit 1; }
-  if [[ -n $(find "$DEST" -mindepth 1 -maxdepth 1 -print -quit) ]]; then
-    echo "Destination project directory is not empty." >&2
+refuse_existing_dir() {
+  local path=$1 label=$2 blocked
+  [[ -e "$path" ]] || return 0
+  if [[ ! -d "$path" ]]; then
+    echo "${label} already exists: ${path}" >&2
     exit 1
   fi
-fi
+  if [[ ! -r "$path" || ! -x "$path" ]]; then
+    echo "Cannot inspect ${label}: ${path}. This user cannot list it." >&2
+    exit 1
+  fi
+  blocked=$(find "$path" -mindepth 1 -maxdepth 1 -print -quit)
+  if [[ -n "$blocked" ]]; then
+    echo "${label} is not empty: ${path} contains ${blocked}. Move that aside or choose an empty directory." >&2
+    exit 1
+  fi
+}
+refuse_existing_dir "$DEST" "Destination project directory"
 if docker ps -a --filter "label=com.docker.compose.project=${PROJECT}" --format '{{.Names}}' | grep -q .; then
   echo "A Compose project named '${PROJECT}' already exists on the destination." >&2
   exit 1
@@ -705,7 +759,7 @@ EOF
       printf 'if [[ -e %q ]]; then echo "Destination path already exists: %s" >&2; exit 1; fi\n' "$name" "$name"
     done
     for name in "${BIND_ABSOLUTE[@]}"; do
-      printf 'if [[ -e %q ]]; then if [[ -d %q ]]; then if [[ -n $(find %q -mindepth 1 -maxdepth 1 -print -quit) ]]; then echo "Destination bind path is not empty: %s" >&2; exit 1; fi; else echo "Destination bind path already exists: %s" >&2; exit 1; fi; fi\n' "$name" "$name" "$name" "$name" "$name"
+      printf 'refuse_existing_dir %q %q\n' "$name" "Destination bind path"
     done
     for name in "${NET_REQUIRED[@]}"; do
       printf 'docker network inspect %q >/dev/null 2>&1 || { echo "Create external network %s on the destination before migrating." >&2; exit 1; }\n' "$name" "$name"
@@ -1681,7 +1735,7 @@ main() {
   log "Local checksums verified."
 
   log "8. Transferring backup to ${SSH_TARGET}:${REMOTE_STAGE}"
-  remote "mkdir -p $(q "$REMOTE_STAGE") $(q "$DEST_PROJECT")"
+  write_remote_stage_setup | remote bash -s -- "$REMOTE_STAGE" "$DEST_PROJECT"
   if type -P rsync >/dev/null 2>&1; then
     rsync_opts=(-aH --numeric-ids)
     if ((VERBOSE)); then
