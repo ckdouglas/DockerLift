@@ -39,7 +39,14 @@ The script connects with a key and never asks for a password. `ssh -o BatchMode=
 
 On Linux, the SSH user is root or a member of the `docker` group. After adding the group, open a new SSH session so the membership applies. Root keeps the Server B backup in `/var/backups` and uses `/opt/docker-migrations/<project>` as the default project directory. Any other user keeps the backup in `~/docker-compose-migration` and uses `~/docker-migrations/<project>`.
 
-The project directory must be missing or empty, and that user must be able to create files in it. For a path such as `/opt/motorsiot`, create it and change its owner to the SSH user before you start. The script checks that before it stops anything on Server A. If the directory already contains a file or subdirectory, the preflight names that entry and stops. Move it aside, or pick another directory. Server B must not already have a Compose project or named volume with the same name.
+The project directory must be missing or empty, and that user must be able to create files in it. For a path outside that user's home, such as `/opt/family-chess`, create it and change its owner to the SSH user before you start:
+
+```bash
+sudo mkdir -p /opt/family-chess
+sudo chown ops2:ops2 /opt/family-chess
+```
+
+The script checks that before it stops anything on Server A. If the directory already contains a file or subdirectory, the preflight names that entry and stops. Move it aside, or pick another directory. Server B must not already have a Compose project or named volume with the same name.
 
 Absolute bind mounts and environment files outside the project are written to the same path by the Docker daemon. Each of those paths must be missing, or an empty directory. Named volumes are restored through Docker too, so Server B needs a local image that contains `tar`. External networks that use a custom driver or custom options must already exist. Plain bridge networks are created if they are missing. On Windows the default project directory is `C:/docker-migrations/<project>`.
 
@@ -95,6 +102,82 @@ Timestamps in the log are the source server's local time.
 ## Rollback
 
 The script prints a `docker compose ... start` command for the original project directory. That starts the stopped containers on Server A. Do not start them while Server B is serving the same data.
+
+## Host nginx
+
+The script does not copy the host nginx, certificates, or DNS. On Server B, one nginx process serves every site. Each hostname has its own file in `/etc/nginx/sites-available`. The host listens on ports 80 and 443 and proxies to the HTTP port published by that project's nginx container. Read the host port from `docker compose ps`. A container port that is not published, such as an application port that only appears as `3001/tcp`, is reachable only on the Docker network.
+
+Create the site file before requesting a certificate. A `listen 443 ssl` block that names a missing certificate makes `nginx -t` fail, and a failed test blocks every reload.
+
+```bash
+mkdir -p /var/www/html
+```
+
+`/etc/nginx/sites-available/example`:
+
+```nginx
+server {
+    listen 80;
+    server_name example.com;
+
+    location /.well-known/acme-challenge/ {
+        root /var/www/html;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+```
+
+Enable that file only. `nginx.conf` should contain `include /etc/nginx/sites-enabled/*;` and should not name a single site. A symlink in `sites-enabled` whose target is missing makes `nginx -t` fail with `open() ".../sites-enabled/<name>" failed`. Remove that symlink before testing.
+
+```bash
+rm -f /etc/nginx/sites-enabled/example
+ln -s /etc/nginx/sites-available/example /etc/nginx/sites-enabled/example
+nginx -t && systemctl reload nginx
+```
+
+The public DNS name must already point at Server B, and port 80 must be reachable from the internet. Confirm the address, install Certbot, and request the certificate:
+
+```bash
+dig +short example.com
+apt update
+apt install -y certbot
+certbot certonly --webroot -w /var/www/html -d example.com
+```
+
+Certbot writes `/etc/letsencrypt/live/example.com/fullchain.pem`. Add the TLS server to the same file. `8089` stands for the host port published by this project's nginx container. Repeat the file for each site, with that site's name, certificate directory, and published port.
+
+```nginx
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/example.com/privkey.pem;
+
+    location / {
+        proxy_pass http://127.0.0.1:8089;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+    }
+}
+```
+
+```bash
+nginx -t && systemctl reload nginx
+```
+
+Leave the port 80 `/.well-known/acme-challenge/` location in place so `certbot renew` can reach the webroot. On current nginx, write `listen 443 ssl;` and `http2 on;` on separate lines. `listen 443 ssl http2;` still loads, and `nginx -t` warns that it is deprecated.
+
+Raw TCP and UDP ports published by the application stay outside nginx. Open those ports on the firewall. Nginx only carries the websites.
 
 ## Tests
 
